@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Polygon Drawer</title>
+
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Syne:wght@400;700;800&display=swap" rel="stylesheet" />
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --border: #21262d;
+      --accent: #3fb950;
+      --accent2: #58a6ff;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --danger: #f85149;
+      --json-bg: #0d1117;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: 'Syne', sans-serif;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 20px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      flex-shrink: 0;
+    }
+
+    header h1 {
+      font-size: 1rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+
+    header span {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+
+    .main {
+      display: flex;
+      flex: 1;
+      overflow: hidden;
+    }
+
+    /* MAP PANEL */
+    #map-panel {
+      flex: 1;
+      position: relative;
+    }
+
+    #map {
+      width: 100%;
+      height: 100%;
+    }
+
+    .map-hint {
+      position: absolute;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 1000;
+      background: rgba(13,17,23,0.88);
+      border: 1px solid var(--accent);
+      color: var(--accent);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.72rem;
+      padding: 6px 14px;
+      border-radius: 4px;
+      pointer-events: none;
+      white-space: nowrap;
+      transition: opacity 0.4s;
+    }
+
+    .map-hint.hidden { opacity: 0; }
+
+    /* JSON PANEL */
+    #json-panel {
+      width: 380px;
+      flex-shrink: 0;
+      border-left: 1px solid var(--border);
+      background: var(--json-bg);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .panel-header span {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.72rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.1em;
+    }
+
+    .panel-header .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+      transition: background 0.3s;
+    }
+
+    .panel-header .status-dot.active { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+
+    .json-actions {
+      display: flex;
+      gap: 8px;
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    button {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.72rem;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 5px 12px;
+      border-radius: 4px;
+      cursor: pointer;
+      letter-spacing: 0.05em;
+      transition: all 0.15s;
+    }
+
+    button:hover { border-color: var(--accent2); color: var(--accent2); }
+    button.danger:hover { border-color: var(--danger); color: var(--danger); }
+
+    #json-output {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.75rem;
+      line-height: 1.7;
+      white-space: pre;
+      color: var(--muted);
+    }
+
+    #json-output.has-data { color: var(--text); }
+
+    /* JSON syntax highlight */
+    .j-key    { color: #79c0ff; }
+    .j-str    { color: #a5d6ff; }
+    .j-num    { color: #ffa657; }
+    .j-bool   { color: #ff7b72; }
+    .j-null   { color: #ff7b72; }
+    .j-punct  { color: var(--muted); }
+
+    .empty-msg {
+      color: var(--muted);
+      text-align: center;
+      margin-top: 60px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.72rem;
+      line-height: 2;
+    }
+
+    /* Scrollbar */
+    #json-output::-webkit-scrollbar { width: 4px; }
+    #json-output::-webkit-scrollbar-track { background: transparent; }
+    #json-output::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+    /* Leaflet draw overrides */
+    .leaflet-draw-toolbar a { background-color: #161b22 !important; border-color: #21262d !important; }
+    .leaflet-draw-toolbar a:hover { background-color: #21262d !important; }
+    .leaflet-bar a, .leaflet-bar a:hover { background-color: #161b22; border-color: #21262d; color: #e6edf3; }
+  </style>
+</head>
+<body>
+
+<header>
+  <h1>⬡ Polygon Drawer</h1>
+  <span>Dessinez un polygone → JSON</span>
+</header>
+
+<div class="main">
+  <div id="map-panel">
+    <div id="map"></div>
+    <div class="map-hint" id="hint">Cliquez sur ✏️ pour commencer à dessiner un polygone</div>
+  </div>
+
+  <div id="json-panel">
+    <div class="panel-header">
+      <span>output.json</span>
+      <div class="status-dot" id="status-dot"></div>
+    </div>
+    <div class="json-actions">
+      <button id="copy-btn">⎘ Copier</button>
+      <button id="clear-btn" class="danger">✕ Effacer</button>
+    </div>
+    <div id="json-output">
+      <div class="empty-msg">// Aucun polygone dessiné<br>// Utilisez l'outil de dessin<br>// sur la carte →</div>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
+<script>
+  // --- MAP SETUP ---
+  const map = L.map('map', { zoomControl: true }).setView([34.0, 9.0], 7);
+
+  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+    attribution: '&copy; OpenStreetMap &copy; CARTO',
+    maxZoom: 19
+  }).addTo(map);
+
+  const drawnItems = new L.FeatureGroup();
+  map.addLayer(drawnItems);
+
+  const drawControl = new L.Control.Draw({
+    edit: { featureGroup: drawnItems },
+    draw: {
+      polygon: {
+        allowIntersection: false,
+        shapeOptions: { color: '#3fb950', fillColor: '#3fb950', fillOpacity: 0.15, weight: 2 }
+      },
+      polyline: false, rectangle: false, circle: false, marker: false, circlemarker: false
+    }
+  });
+  map.addControl(drawControl);
+
+  // --- STATE ---
+  let polygonCounter = 0;
+
+  // --- AREA CALCULATION (Shoelace formula, result in ha) ---
+  function calcAreaHa(latlngs) {
+    const R = 6371000; // Earth radius in meters
+    const toRad = d => d * Math.PI / 180;
+    let area = 0;
+    const n = latlngs.length;
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const xi = toRad(latlngs[i].lng) * Math.cos(toRad(latlngs[i].lat));
+      const yi = toRad(latlngs[i].lat);
+      const xj = toRad(latlngs[j].lng) * Math.cos(toRad(latlngs[j].lat));
+      const yj = toRad(latlngs[j].lat);
+      area += xi * yj - xj * yi;
+    }
+    const areaSqM = Math.abs(area / 2) * R * R;
+    return areaSqM / 10000;
+  }
+
+  // --- JSON HIGHLIGHT ---
+  function highlight(jsonStr) {
+    return jsonStr
+      .replace(/("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g, match => {
+        if (/^"/.test(match)) {
+          if (/:$/.test(match)) return `<span class="j-key">${match}</span>`;
+          return `<span class="j-str">${match}</span>`;
+        }
+        if (/true|false/.test(match)) return `<span class="j-bool">${match}</span>`;
+        if (/null/.test(match)) return `<span class="j-null">${match}</span>`;
+        return `<span class="j-num">${match}</span>`;
+      })
+      .replace(/[{}\[\],]/g, m => `<span class="j-punct">${m}</span>`);
+  }
+
+  // --- RENDER JSON ---
+  function renderJSON(data) {
+    const el = document.getElementById('json-output');
+    el.classList.add('has-data');
+    el.innerHTML = highlight(JSON.stringify(data, null, 2));
+    document.getElementById('status-dot').classList.add('active');
+  }
+
+  // --- DRAW EVENTS ---
+  map.on(L.Draw.Event.CREATED, e => {
+    drawnItems.clearLayers();
+    drawnItems.addLayer(e.layer);
+
+    const latlngs = e.layer.getLatLngs()[0];
+    polygonCounter++;
+
+    const now = new Date().toISOString();
+    const data = {
+      id: String(polygonCounter),
+      area_ha: calcAreaHa(latlngs),
+      created_at: now,
+      modified_at: now,
+      coordinates: latlngs.map(p => ({ lat: p.lat, lng: p.lng }))
+    };
+
+    renderJSON(data);
+    document.getElementById('hint').classList.add('hidden');
+  });
+
+  map.on(L.Draw.Event.EDITED, e => {
+    e.layers.eachLayer(layer => {
+      const latlngs = layer.getLatLngs()[0];
+      const now = new Date().toISOString();
+      const data = {
+        id: String(polygonCounter),
+        area_ha: calcAreaHa(latlngs),
+        created_at: now,
+        modified_at: now,
+        coordinates: latlngs.map(p => ({ lat: p.lat, lng: p.lng }))
+      };
+      renderJSON(data);
+    });
+  });
+
+  map.on(L.Draw.Event.DELETED, () => {
+    const el = document.getElementById('json-output');
+    el.classList.remove('has-data');
+    el.innerHTML = '<div class="empty-msg">// Polygone supprimé<br>// Dessinez-en un nouveau</div>';
+    document.getElementById('status-dot').classList.remove('active');
+    document.getElementById('hint').classList.remove('hidden');
+  });
+
+  // --- COPY ---
+  document.getElementById('copy-btn').addEventListener('click', () => {
+    const el = document.getElementById('json-output');
+    if (!el.classList.contains('has-data')) return;
+    navigator.clipboard.writeText(el.innerText).then(() => {
+      const btn = document.getElementById('copy-btn');
+      btn.textContent = '✓ Copié!';
+      setTimeout(() => btn.textContent = '⎘ Copier', 1500);
+    });
+  });
+
+  // --- CLEAR ---
+  document.getElementById('clear-btn').addEventListener('click', () => {
+    drawnItems.clearLayers();
+    const el = document.getElementById('json-output');
+    el.classList.remove('has-data');
+    el.innerHTML = '<div class="empty-msg">// Aucun polygone dessiné<br>// Utilisez l\'outil de dessin<br>// sur la carte →</div>';
+    document.getElementById('status-dot').classList.remove('active');
+    document.getElementById('hint').classList.remove('hidden');
+  });
+</script>
+</body>
+</html>
