@@ -181,7 +181,7 @@ def execute_pipeline(job_id: str, input_json: Path):
 # ---------------------------------------------------------------------------
 # ENDPOINTS
 # ---------------------------------------------------------------------------
-
+# Note : l'endpoint principal est /api/cartographier qui lance tout le pipeline
 @app.post("/api/cartographier")
 async def cartographier(request: CartographierRequest):
     """
