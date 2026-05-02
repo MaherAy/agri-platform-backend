@@ -15,6 +15,11 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from classify import classify_parcelle
+import math
+from shapely.geometry import shape, mapping
+from shapely.ops import transform
+import pyproj
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -87,6 +92,31 @@ app.add_middleware(
 # HELPERS
 # ---------------------------------------------------------------------------
 
+# ── Helper : calcul surface en hectares depuis GeoJSON ───────
+def geojson_to_hectares(geojson_polygon: dict) -> float:
+    """Calcule la surface d'un polygone GeoJSON en hectares."""
+    try:
+        geom = shape(geojson_polygon)
+        # Projection UTM pour calcul métrique précis
+        wgs84   = pyproj.CRS('EPSG:4326')
+        utm     = pyproj.CRS('EPSG:32632')  # UTM Zone 32N (Tunisie)
+        project = pyproj.Transformer.from_crs(wgs84, utm,
+                                               always_xy=True).transform
+        geom_utm = transform(project, geom)
+        return round(geom_utm.area / 10000, 2)  # m² → ha
+    except Exception:
+        return 0.0
+
+
+# ── Modèle Pydantic pour l'endpoint ─────────────────────────
+from pydantic import BaseModel
+from typing import Any, Dict
+
+class CartographierRequest(BaseModel):
+    polygone_perimetre: Dict[str, Any]  # GeoJSON Polygon
+    date: str = "2026-06-15"
+
+
 def write_input_json(job_id: str, parcels: list[Parcel]) -> Path:
     """Écrit les parcelles dans un fichier JSON propre au job."""
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
@@ -151,6 +181,104 @@ def execute_pipeline(job_id: str, input_json: Path):
 # ---------------------------------------------------------------------------
 # ENDPOINTS
 # ---------------------------------------------------------------------------
+
+@app.post("/api/cartographier")
+async def cartographier(request: CartographierRequest):
+    """
+    1. Reçoit un polygone GeoJSON + date
+    2. Lance convert.py (download Sentinel-2) + extract.py
+    3. Classifie chaque parcelle avec le modèle RF
+    4. Retourne oliveraies + stats
+    """
+    import uuid, asyncio, subprocess, tempfile, os
+
+    job_id  = str(uuid.uuid4())
+    tmp_dir = Path(f"/tmp/cartographier_{job_id}")
+    tmp_dir.mkdir(exist_ok=True)
+
+    # ── Étape 1 : Sauvegarder le polygone en test.json ───────
+    test_json = {
+        "parcels": [{
+            "id":          job_id[:8],
+            "name":        f"Parcelle_{job_id[:8]}",
+            "area_ha":     geojson_to_hectares(request.polygone_perimetre),
+            "coordinates": [
+                {"lat": coord[1], "lng": coord[0]}
+                for coord in
+                request.polygone_perimetre.get("coordinates", [[]])[0]
+            ],
+            "date": request.date
+        }]
+    }
+
+    test_json_path = tmp_dir / "test.json"
+    with open(test_json_path, "w") as f:
+        json.dump(test_json, f)
+
+    # ── Étape 2 : Lancer pipeline (convert + extract) ────────
+    try:
+        result = subprocess.run(
+            ["python", "pipeline.py", "--input", str(test_json_path),
+             "--output", str(tmp_dir)],
+            capture_output=True, text=True, timeout=3600
+        )
+        if result.returncode != 0:
+            return {"error": f"Pipeline failed: {result.stderr}"}
+    except subprocess.TimeoutExpired:
+        return {"error": "Pipeline timeout (>1h)"}
+    except Exception as e:
+        return {"error": str(e)}
+
+    # ── Étape 3 : Charger les stats.json générés ─────────────
+    json_files = list(tmp_dir.glob("**/*_stats.json"))
+    if not json_files:
+        return {"error": "Aucun fichier stats.json généré"}
+
+    # ── Étape 4 : Classifier chaque parcelle ─────────────────
+    oliveraies = []
+    repartition = {"extensif": 0, "intensif": 0, "hyper_intensif": 0}
+    surface_totale = 0.0
+
+    for json_path in json_files:
+        with open(json_path) as f:
+            stats_json = json.load(f)
+
+        # Classification RF
+        clf_result = classify_parcelle(stats_json)
+        label      = clf_result["label"]
+        confiance  = clf_result["confiance"]
+
+        # Surface
+        surface_ha = geojson_to_hectares(request.polygone_perimetre)
+        surface_totale += surface_ha
+
+        # Mapping label → clé repartition
+        rep_key = label  # 'extensif', 'hyper_intensif'
+        if label == "neutre":
+            rep_key = "intensif"   # adapter selon nomenclature jury
+        repartition[rep_key] = repartition.get(rep_key, 0) + 1
+
+        oliveraies.append({
+            "polygone":   request.polygone_perimetre,
+            "systeme":    label,
+            "display":    clf_result["display"],
+            "confiance":  confiance,
+            "surface_ha": surface_ha,
+            "probabilites": clf_result["probabilites"],
+        })
+
+    # ── Étape 5 : Stats globales ──────────────────────────────
+    stats = {
+        "total_oliveraies":  len(oliveraies),
+        "surface_totale_ha": round(surface_totale, 2),
+        "repartition":       repartition,
+    }
+
+    return {
+        "job_id":      job_id,
+        "oliveraies":  oliveraies,
+        "stats":       stats,
+    }
 
 @app.get("/", tags=["info"])
 async def root():
@@ -232,6 +360,7 @@ async def get_status(job_id: str):
     if job_id not in JOBS:
         raise HTTPException(status_code=404, detail=f"Job {job_id} introuvable")
     return JobStatus(**JOBS[job_id])
+
 
 
 @app.get("/results/{job_id}", tags=["results"])
