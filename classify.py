@@ -10,6 +10,11 @@ rf_pipeline  = joblib.load(BASE / 'rf_pipeline.pkl')
 imputer      = joblib.load(BASE / 'imputer.pkl')
 feature_cols = joblib.load(BASE / 'feature_columns.pkl')
 
+# ── Patch compatibilité sklearn (version mismatch) ───────────
+if not hasattr(imputer, '_fill_dtype'):
+    imputer._fill_dtype = getattr(imputer, '_fit_dtype', np.float64)
+# ─────────────────────────────────────────────────────────────
+
 LABEL_MAP = {
     'neutre':         '🟡 Neutre (non-oliveraie)',
     'extensif':       '🟢 Extensif (1-3 t/ha)',
@@ -53,12 +58,12 @@ def extract_features_from_stats(stats_json: dict) -> np.ndarray:
     # GLCM : non disponible depuis stats.json seul
     # → on met des valeurs moyennes (neutres) issues du training
     glcm_defaults = {
-        'glcm_contrast':     83.0,
-        'glcm_dissimilarity': 6.5,
-        'glcm_homogeneity':   0.35,
-        'glcm_energy':        0.45,
-        'glcm_correlation':   0.57,
-        'glcm_ASM':           0.21,
+        'glcm_contrast':      83.0,
+        'glcm_dissimilarity':  6.5,
+        'glcm_homogeneity':    0.35,
+        'glcm_energy':         0.45,
+        'glcm_correlation':    0.57,
+        'glcm_ASM':            0.21,
     }
 
     features = [
