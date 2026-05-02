@@ -1,21 +1,23 @@
 """
 api.py — FastAPI wrapping the Sentinel-2 pipeline
 ==================================================
-POST /process              → soumet des parcelles, retourne un job_id
-GET  /status/{job_id}      → état du job
-GET  /results/{job_id}     → résultats
+POST /process   → soumet des parcelles, retourne un job_id
+GET  /status/{job_id}  → état du job
+GET  /results/{job_id} → résultats
 GET  /download/{job_id}/{filename} → télécharger un fichier résultat
-POST /api/cartographier    → classifie un job déjà complété (sans relancer le pipeline)
 """
 
 import json
+import shutil
+import sys
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Any, Dict
+from typing import Optional
 from classify import classify_parcelle
-
-from shapely.geometry import shape
+import math
+from shapely.geometry import shape, mapping
 from shapely.ops import transform
 import pyproj
 
@@ -25,6 +27,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from uvicorn import run as uvicorn_run
 
+# Import direct du pipeline (pas de subprocess → pas de boucle infinie)
 from pipeline import main as run_pipeline_main
 
 # ---------------------------------------------------------------------------
@@ -62,16 +65,10 @@ class JobStatus(BaseModel):
     job_id: str
     status: str        # pending | processing | completed | failed
     created_at: str
-    started_at: Optional[str]   = None
+    started_at: Optional[str]  = None
     completed_at: Optional[str] = None
-    error: Optional[str]        = None
-    results: Optional[dict]     = None
-
-
-class CartographierRequest(BaseModel):
-    job_id: str
-    polygone_perimetre: Dict[str, Any]  # GeoJSON Polygon
-    date: str = "2026-06-15"
+    error: Optional[str]       = None
+    results: Optional[dict]    = None
 
 # ---------------------------------------------------------------------------
 # APP
@@ -84,12 +81,8 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:3000",
-    ],
+    allow_origins=["http://localhost:5173", "http://localhost:3000",
+                   "http://127.0.0.1:5173", "http://127.0.0.1:3000"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -99,17 +92,29 @@ app.add_middleware(
 # HELPERS
 # ---------------------------------------------------------------------------
 
+# ── Helper : calcul surface en hectares depuis GeoJSON ───────
 def geojson_to_hectares(geojson_polygon: dict) -> float:
     """Calcule la surface d'un polygone GeoJSON en hectares."""
     try:
-        geom     = shape(geojson_polygon)
-        wgs84    = pyproj.CRS('EPSG:4326')
-        utm      = pyproj.CRS('EPSG:32632')  # UTM Zone 32N (Tunisie)
-        project  = pyproj.Transformer.from_crs(wgs84, utm, always_xy=True).transform
+        geom = shape(geojson_polygon)
+        # Projection UTM pour calcul métrique précis
+        wgs84   = pyproj.CRS('EPSG:4326')
+        utm     = pyproj.CRS('EPSG:32632')  # UTM Zone 32N (Tunisie)
+        project = pyproj.Transformer.from_crs(wgs84, utm,
+                                               always_xy=True).transform
         geom_utm = transform(project, geom)
         return round(geom_utm.area / 10000, 2)  # m² → ha
     except Exception:
         return 0.0
+
+
+# ── Modèle Pydantic pour l'endpoint ─────────────────────────
+from pydantic import BaseModel
+from typing import Any, Dict
+
+class CartographierRequest(BaseModel):
+    polygone_perimetre: Dict[str, Any]  # GeoJSON Polygon
+    date: str = "2026-06-15"
 
 
 def write_input_json(job_id: str, parcels: list[Parcel]) -> Path:
@@ -177,6 +182,283 @@ def execute_pipeline(job_id: str, input_json: Path):
 # ENDPOINTS
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# NOUVEAU — Export GeoJSON annoté (compatible QGIS)
+# ---------------------------------------------------------------------------
+
+@app.get("/export/geojson/{job_id}", tags=["export"])
+async def export_geojson(job_id: str):
+    """
+    Exporte un GeoJSON FeatureCollection avec tous les polygones annotés du job.
+
+    Chaque Feature contient en propriétés :
+      - id, systeme, display, confiance, surface_ha, probabilites
+
+    Le fichier retourné est directement ouvrable dans QGIS
+    (glisser-déposer ou Couche > Ajouter une couche vectorielle).
+    """
+    if job_id not in JOBS:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} introuvable")
+
+    job = JOBS[job_id]
+    if job["status"] != "completed":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Job non terminé (statut : {job['status']})"
+        )
+
+    oliveraies = job.get("oliveraies", [])
+    if not oliveraies:
+        raise HTTPException(
+            status_code=404,
+            detail="Aucune oliveraie trouvée pour ce job. "
+                   "Assurez-vous d'utiliser un job_id issu de POST /api/cartographier."
+        )
+
+    features = []
+    for idx, o in enumerate(oliveraies):
+        feature = {
+            "type": "Feature",
+            "geometry": o.get("polygone"),
+            "properties": {
+                "id":           idx + 1,
+                "systeme":      o.get("systeme", "inconnu"),
+                "display":      o.get("display", ""),
+                "confiance":    round(o.get("confiance", 0), 4),
+                "confiance_pct": f"{round(o.get('confiance', 0) * 100, 1)}%",
+                "surface_ha":   o.get("surface_ha", 0),
+                "probabilites": json.dumps(o.get("probabilites", {})),
+            },
+        }
+        features.append(feature)
+
+    geojson = {
+        "type": "FeatureCollection",
+        "name": f"oliveraies_{job_id[:8]}",
+        "crs": {
+            "type": "name",
+            "properties": {"name": "urn:ogc:def:crs:OGC:1.3:CRS84"},
+        },
+        "features": features,
+    }
+
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    geojson_path = JOBS_DIR / f"{job_id}_oliveraies.geojson"
+    with open(geojson_path, "w", encoding="utf-8") as f:
+        json.dump(geojson, f, indent=2, ensure_ascii=False)
+
+    return FileResponse(
+        path=geojson_path,
+        filename=f"oliveraies_{job_id[:8]}.geojson",
+        media_type="application/geo+json",
+        headers={
+            "Content-Disposition":
+                f'attachment; filename="oliveraies_{job_id[:8]}.geojson"'
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# NOUVEAU — Dashboard / tableau de bord récapitulatif
+# ---------------------------------------------------------------------------
+
+@app.get("/dashboard/{job_id}", tags=["dashboard"])
+async def get_dashboard(job_id: str):
+    """
+    Tableau de bord récapitulatif pour un job :
+
+    **KPIs principaux**
+    - Nombre d'oliveraies détectées
+    - Surface totale (ha)
+    - Surface moyenne par oliveraie (ha)
+    - Confiance moyenne du modèle RF
+
+    **Répartition par système**
+    - Extensif / Intensif / Hyper-intensif : count, surface, pourcentage
+
+    **Distribution des confiances**
+    - Tranches : 0–50 % / 50–70 % / 70–85 % / 85–100 %
+    """
+    if job_id not in JOBS:
+        raise HTTPException(status_code=404, detail=f"Job {job_id} introuvable")
+
+    job = JOBS[job_id]
+    if job["status"] != "completed":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Job non terminé (statut : {job['status']})"
+        )
+
+    oliveraies = job.get("oliveraies", [])
+
+    if not oliveraies:
+        return {
+            "job_id":  job_id,
+            "message": "Aucune oliveraie détectée pour ce job.",
+            "kpis": {
+                "total_oliveraies":   0,
+                "surface_totale_ha":  0,
+                "surface_moyenne_ha": 0,
+                "confiance_moyenne":  0,
+            },
+            "repartition_systeme":    {},
+            "distribution_confiance": {},
+        }
+
+    # ── KPIs principaux ──────────────────────────────────────
+    surfaces   = [o.get("surface_ha", 0) for o in oliveraies]
+    confiances = [o.get("confiance", 0)  for o in oliveraies]
+
+    total_oliveraies  = len(oliveraies)
+    surface_totale    = round(sum(surfaces), 2)
+    surface_moyenne   = round(surface_totale / total_oliveraies, 2)
+    confiance_moyenne = round(sum(confiances) / total_oliveraies, 3)
+
+    # ── Répartition par système ──────────────────────────────
+    repartition: dict[str, dict] = {}
+    for o in oliveraies:
+        systeme = o.get("systeme", "inconnu")
+        if systeme not in repartition:
+            repartition[systeme] = {
+                "count":      0,
+                "surface_ha": 0.0,
+                "display":    o.get("display", systeme),
+            }
+        repartition[systeme]["count"]      += 1
+        repartition[systeme]["surface_ha"] += o.get("surface_ha", 0)
+
+    for systeme in repartition:
+        repartition[systeme]["surface_ha"]  = round(repartition[systeme]["surface_ha"], 2)
+        repartition[systeme]["pourcentage"] = round(
+            repartition[systeme]["count"] / total_oliveraies * 100, 1
+        )
+
+    # ── Distribution des confiances (tranches) ────────────────
+    tranches = {"0-50%": 0, "50-70%": 0, "70-85%": 0, "85-100%": 0}
+    for c in confiances:
+        pct = c * 100
+        if pct < 50:
+            tranches["0-50%"]   += 1
+        elif pct < 70:
+            tranches["50-70%"]  += 1
+        elif pct < 85:
+            tranches["70-85%"]  += 1
+        else:
+            tranches["85-100%"] += 1
+
+    return {
+        "job_id":       job_id,
+        "generated_at": datetime.now().isoformat(),
+        "kpis": {
+            "total_oliveraies":   total_oliveraies,
+            "surface_totale_ha":  surface_totale,
+            "surface_moyenne_ha": surface_moyenne,
+            "confiance_moyenne":  confiance_moyenne,
+        },
+        "repartition_systeme":    repartition,
+        "distribution_confiance": tranches,
+    }
+
+
+# Note : l'endpoint principal est /api/cartographier qui lance tout le pipeline
+@app.post("/api/cartographier")
+async def cartographier(request: CartographierRequest):
+    """
+    1. Reçoit un polygone GeoJSON + date
+    2. Lance convert.py (download Sentinel-2) + extract.py
+    3. Classifie chaque parcelle avec le modèle RF
+    4. Retourne oliveraies + stats
+    """
+    import uuid, asyncio, subprocess, tempfile, os
+
+    job_id  = str(uuid.uuid4())
+    tmp_dir = Path(f"/tmp/cartographier_{job_id}")
+    tmp_dir.mkdir(exist_ok=True)
+
+    # ── Étape 1 : Sauvegarder le polygone en test.json ───────
+    test_json = {
+        "parcels": [{
+            "id":          job_id[:8],
+            "name":        f"Parcelle_{job_id[:8]}",
+            "area_ha":     geojson_to_hectares(request.polygone_perimetre),
+            "coordinates": [
+                {"lat": coord[1], "lng": coord[0]}
+                for coord in
+                request.polygone_perimetre.get("coordinates", [[]])[0]
+            ],
+            "date": request.date
+        }]
+    }
+
+    test_json_path = tmp_dir / "test.json"
+    with open(test_json_path, "w") as f:
+        json.dump(test_json, f)
+
+    # ── Étape 2 : Lancer pipeline (convert + extract) ────────
+    try:
+        result = subprocess.run(
+            ["python", "pipeline.py", "--input", str(test_json_path),
+             "--output", str(tmp_dir)],
+            capture_output=True, text=True, timeout=3600
+        )
+        if result.returncode != 0:
+            return {"error": f"Pipeline failed: {result.stderr}"}
+    except subprocess.TimeoutExpired:
+        return {"error": "Pipeline timeout (>1h)"}
+    except Exception as e:
+        return {"error": str(e)}
+
+    # ── Étape 3 : Charger les stats.json générés ─────────────
+    json_files = list(tmp_dir.glob("**/*_stats.json"))
+    if not json_files:
+        return {"error": "Aucun fichier stats.json généré"}
+
+    # ── Étape 4 : Classifier chaque parcelle ─────────────────
+    oliveraies = []
+    repartition = {"extensif": 0, "intensif": 0, "hyper_intensif": 0}
+    surface_totale = 0.0
+
+    for json_path in json_files:
+        with open(json_path) as f:
+            stats_json = json.load(f)
+
+        # Classification RF
+        clf_result = classify_parcelle(stats_json)
+        label      = clf_result["label"]
+        confiance  = clf_result["confiance"]
+
+        # Surface
+        surface_ha = geojson_to_hectares(request.polygone_perimetre)
+        surface_totale += surface_ha
+
+        # Mapping label → clé repartition
+        rep_key = label  # 'extensif', 'hyper_intensif'
+        if label == "neutre":
+            rep_key = "intensif"   # adapter selon nomenclature jury
+        repartition[rep_key] = repartition.get(rep_key, 0) + 1
+
+        oliveraies.append({
+            "polygone":   request.polygone_perimetre,
+            "systeme":    label,
+            "display":    clf_result["display"],
+            "confiance":  confiance,
+            "surface_ha": surface_ha,
+            "probabilites": clf_result["probabilites"],
+        })
+
+    # ── Étape 5 : Stats globales ──────────────────────────────
+    stats = {
+        "total_oliveraies":  len(oliveraies),
+        "surface_totale_ha": round(surface_totale, 2),
+        "repartition":       repartition,
+    }
+
+    return {
+        "job_id":      job_id,
+        "oliveraies":  oliveraies,
+        "stats":       stats,
+    }
+
 @app.get("/", tags=["info"])
 async def root():
     return {
@@ -188,7 +470,6 @@ async def root():
             "GET  /results/{job_id}":          "Résultats du job",
             "GET  /download/{job_id}/{file}":  "Télécharger un fichier résultat",
             "GET  /jobs":                      "Lister tous les jobs",
-            "POST /api/cartographier":         "Classifier un job déjà complété",
         },
     }
 
@@ -199,7 +480,7 @@ async def process_parcels(request: ProcessingRequest, background_tasks: Backgrou
     Soumet des parcelles pour traitement Sentinel-2.
 
     Body JSON attendu :
-```json
+    ```json
     {
       "parcels": [
         {
@@ -215,7 +496,7 @@ async def process_parcels(request: ProcessingRequest, background_tasks: Backgrou
         }
       ]
     }
-```
+    ```
     """
     if not request.parcels:
         raise HTTPException(status_code=400, detail="Aucune parcelle fournie")
@@ -224,9 +505,10 @@ async def process_parcels(request: ProcessingRequest, background_tasks: Backgrou
         if len(p.coordinates) < 3:
             raise HTTPException(
                 status_code=400,
-                detail=f"Parcelle {p.id} doit avoir au moins 3 coordonnées",
+                detail=f"Parcelle {p.id} doit avoir au moins 3 coordonnées"
             )
 
+    # Créer le job
     job_id = str(uuid.uuid4())
     JOBS[job_id] = {
         "job_id":       job_id,
@@ -238,7 +520,10 @@ async def process_parcels(request: ProcessingRequest, background_tasks: Backgrou
         "results":      None,
     }
 
+    # Écrire le JSON d'entrée propre au job
     input_json = write_input_json(job_id, request.parcels)
+
+    # Lancer le pipeline en arrière-plan (thread, pas subprocess)
     background_tasks.add_task(execute_pipeline, job_id, input_json)
 
     return {
@@ -254,6 +539,7 @@ async def get_status(job_id: str):
     if job_id not in JOBS:
         raise HTTPException(status_code=404, detail=f"Job {job_id} introuvable")
     return JobStatus(**JOBS[job_id])
+
 
 
 @app.get("/results/{job_id}", tags=["results"])
@@ -302,74 +588,6 @@ async def list_jobs():
             {"job_id": jid, "status": j["status"], "created_at": j["created_at"]}
             for jid, j in JOBS.items()
         ],
-    }
-
-
-@app.post("/api/cartographier", tags=["classification"])
-async def cartographier(request: CartographierRequest):
-    """
-    Reçoit un job_id déjà complété + le polygone GeoJSON.
-    Lit les stats.json déjà générés par le pipeline et classifie
-    chaque parcelle via le modèle RF — sans relancer le pipeline.
-    """
-    job_id = request.job_id
-
-    # ── Vérifier que le job existe et est terminé ─────────────
-    if job_id not in JOBS:
-        raise HTTPException(status_code=404, detail=f"Job {job_id} introuvable")
-
-    job = JOBS[job_id]
-    if job["status"] != "completed":
-        raise HTTPException(
-            status_code=400,
-            detail=f"Job non terminé (statut actuel : {job['status']})",
-        )
-
-    # ── Trouver les stats.json déjà produits par le pipeline ──
-    json_files = list(EXTRACTION_OUTPUT.glob("**/*_stats.json"))
-    if not json_files:
-        raise HTTPException(
-            status_code=404,
-            detail="Aucun fichier *_stats.json trouvé dans extraction_output/",
-        )
-
-    # ── Classifier chaque parcelle ────────────────────────────
-    oliveraies     = []
-    repartition    = {"neutre": 0, "extensif": 0, "hyper_intensif": 0}
-    surface_totale = 0.0
-
-    for json_path in json_files:
-        with open(json_path, encoding="utf-8") as f:
-            stats_json = json.load(f)
-
-        clf_result = classify_parcelle(stats_json)
-        label      = clf_result["label"]
-        confiance  = clf_result["confiance"]
-
-        surface_ha      = geojson_to_hectares(request.polygone_perimetre)
-        surface_totale += surface_ha
-
-        repartition[label] = repartition.get(label, 0) + 1
-
-        oliveraies.append({
-            "polygone":     request.polygone_perimetre,
-            "systeme":      label,
-            "display":      clf_result["display"],
-            "confiance":    confiance,
-            "surface_ha":   surface_ha,
-            "probabilites": clf_result["probabilites"],
-        })
-
-    stats = {
-        "total_oliveraies":  len(oliveraies),
-        "surface_totale_ha": round(surface_totale, 2),
-        "repartition":       repartition,
-    }
-
-    return {
-        "job_id":     job_id,
-        "oliveraies": oliveraies,
-        "stats":      stats,
     }
 
 # ---------------------------------------------------------------------------
